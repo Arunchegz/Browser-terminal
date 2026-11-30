@@ -11,7 +11,7 @@ concurrency:
 
 env:
   # EDIT THIS: your Space as "username/space-name"
-  HF_SPACE: your-hf-username/your-space-name
+  HF_SPACE: arunchegz1/Web_terminal
 
 jobs:
   sync:
