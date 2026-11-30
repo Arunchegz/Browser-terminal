@@ -1,3 +1,8 @@
+"""Browser terminal on a Hugging Face Gradio-SDK Space (free CPU).
+
+xterm.js in the browser <-> WebSocket <-> a real PTY running tmux/bash.
+Password protected. Files persist on the private HF bucket mounted at /data.
+"""
 import asyncio
 import fcntl
 import hashlib
@@ -12,79 +17,35 @@ import subprocess
 import termios
 from urllib.parse import parse_qs, urlparse
 
-import httpx
 import uvicorn
-import websockets
 from fastapi import FastAPI, Request, WebSocket
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
-from starlette.background import BackgroundTask
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 # ---------------- config ----------------
-PASSWORD = os.environ.get("ACCESS_PASSWORD")  # set in Space -> Settings -> Secrets
+PASSWORD = os.environ.get("ACCESS_PASSWORD")  # Space -> Settings -> Secrets
 if not PASSWORD:
     raise RuntimeError("Set the ACCESS_PASSWORD secret in your Space settings.")
 
-BACKEND_PORT = 4096
-HOME = os.path.expanduser("~")
-NPM_PREFIX = f"{HOME}/.npm-global"  # kept on local disk (fast, symlink-safe)
-
-# Persistent storage: the private HF bucket mounted as a volume at /data
+# Persistent storage: private HF bucket mounted as a volume at /data
 # (same as the Huggingface-telegram-downloader Space, PERSISTENT_STORAGE=/data).
 DATA = os.environ.get("PERSISTENT_STORAGE", "/data")
 if not (os.path.isdir(DATA) and os.access(DATA, os.W_OK)):
     print(f"[warn] {DATA} is not mounted/writable -> falling back to ephemeral disk")
-    DATA = f"{HOME}/data"
-WORKDIR = f"{DATA}/workspace"
-OC_DATA = f"{DATA}/opencode/share"    # sessions, auth, history
-OC_CONFIG = f"{DATA}/opencode/config"  # opencode.json, agents, etc.
-OC_STATE = f"{DATA}/opencode/state"
+    DATA = os.path.join(os.path.expanduser("~"), "data")
+WORKDIR = f"{DATA}/workspace"   # shell starts here
+SHELL_HOME = f"{DATA}/home"     # dotfiles, shell history, git config persist here
+
 COOKIE = "space_auth"
-TOKEN = hmac.new(PASSWORD.encode(), b"space-proxy-v1", hashlib.sha256).hexdigest()
+TOKEN = hmac.new(PASSWORD.encode(), b"space-term-v1", hashlib.sha256).hexdigest()
 
-HOP_BY_HOP = {
-    "host", "connection", "keep-alive", "transfer-encoding", "upgrade",
-    "proxy-authenticate", "proxy-authorization", "te", "trailers",
-}
-
-
-# ---------------- backend (opencode) ----------------
-def base_env() -> dict:
-    """Environment shared by opencode and the browser terminal."""
-    env = os.environ.copy()
-    env["HOME"] = HOME
-    env["XDG_DATA_HOME"] = OC_DATA
-    env["XDG_CONFIG_HOME"] = OC_CONFIG
-    env["XDG_STATE_HOME"] = OC_STATE
-    env["PATH"] = f"{NPM_PREFIX}/bin:" + env.get("PATH", "")
-    return env
-
-
-def start_backend():
-    for d in (WORKDIR, OC_DATA, OC_CONFIG, OC_STATE):
-        os.makedirs(d, exist_ok=True)
-    env = base_env()
-    if not shutil.which("opencode", path=env["PATH"]):
-        subprocess.run(
-            ["npm", "install", "-g", "opencode-ai", "--prefix", NPM_PREFIX],
-            check=True,
-        )
-    # Check `opencode web --help` in case flags change between versions.
-    return subprocess.Popen(
-        ["opencode", "web", "--hostname", "127.0.0.1", "--port", str(BACKEND_PORT)],
-        cwd=WORKDIR,
-        env=env,
-    )
-
-
-# ---------------- proxy ----------------
 app = FastAPI()
-client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{BACKEND_PORT}", timeout=None)
 
 
 def authed(cookies) -> bool:
     return hmac.compare_digest(cookies.get(COOKIE, ""), TOKEN)
 
 
+# ---------------- login ----------------
 LOGIN_HTML = """<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Login</title>
 <body style="font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0">
@@ -112,7 +73,7 @@ async def login(request: Request):
     return HTMLResponse(LOGIN_HTML.format(msg="Wrong password"), status_code=401)
 
 
-# ---------------- browser terminal ----------------
+# ---------------- terminal ----------------
 TERM_HTML = r"""<!doctype html>
 <meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Terminal</title>
@@ -134,7 +95,7 @@ const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open(document.getElementById('t'));
 fit.fit();
-const ws = new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/_term/ws');
+const ws = new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
 ws.binaryType = 'arraybuffer';
 const send = o => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
 const sendSize = () => send({type:'resize', cols:term.cols, rows:term.rows});
@@ -159,14 +120,22 @@ def set_winsize(fd: int, rows: int, cols: int):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-@app.get("/_term")
-async def term_page(request: Request):
+def shell_env() -> dict:
+    env = os.environ.copy()
+    env["HOME"] = SHELL_HOME
+    env["TERM"] = "xterm-256color"
+    env["LANG"] = env.get("LANG", "C.UTF-8")
+    return env
+
+
+@app.get("/")
+async def index(request: Request):
     if not authed(request.cookies):
         return RedirectResponse("/_login")
     return HTMLResponse(TERM_HTML)
 
 
-@app.websocket("/_term/ws")
+@app.websocket("/ws")
 async def term_ws(ws: WebSocket):
     origin = ws.headers.get("origin")
     if not authed(ws.cookies) or (
@@ -178,8 +147,7 @@ async def term_ws(ws: WebSocket):
 
     loop = asyncio.get_running_loop()
     os.makedirs(WORKDIR, exist_ok=True)
-    env = base_env()
-    env["TERM"] = "xterm-256color"
+    os.makedirs(SHELL_HOME, exist_ok=True)
     # tmux (if installed) keeps the shell alive across reconnects / phone sleep
     if shutil.which("tmux"):
         cmd = ["tmux", "new-session", "-A", "-s", "main"]
@@ -193,7 +161,7 @@ async def term_ws(ws: WebSocket):
         stdout=slave,
         stderr=slave,
         cwd=WORKDIR,
-        env=env,
+        env=shell_env(),
         close_fds=True,
         start_new_session=True,
         preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
@@ -252,7 +220,7 @@ async def term_ws(ws: WebSocket):
         except Exception:
             pass
         try:
-            os.killpg(proc.pid, signal.SIGHUP)
+            os.killpg(proc.pid, signal.SIGHUP)  # detaches tmux client; session keeps running
         except OSError:
             pass
         try:
@@ -272,82 +240,5 @@ async def term_ws(ws: WebSocket):
             pass
 
 
-@app.websocket("/{path:path}")
-async def ws_proxy(ws: WebSocket, path: str):
-    if not authed(ws.cookies):
-        await ws.close(code=1008)
-        return
-    subprotocols = ws.scope.get("subprotocols") or []
-    await ws.accept(subprotocol=subprotocols[0] if subprotocols else None)
-    query = f"?{ws.url.query}" if ws.url.query else ""
-    uri = f"ws://127.0.0.1:{BACKEND_PORT}/{path}{query}"
-    try:
-        async with websockets.connect(
-            uri, max_size=None, subprotocols=subprotocols or None
-        ) as up:
-
-            async def client_to_upstream():
-                while True:
-                    msg = await ws.receive()
-                    if msg["type"] == "websocket.disconnect":
-                        break
-                    if msg.get("text") is not None:
-                        await up.send(msg["text"])
-                    elif msg.get("bytes") is not None:
-                        await up.send(msg["bytes"])
-
-            async def upstream_to_client():
-                async for m in up:
-                    if isinstance(m, str):
-                        await ws.send_text(m)
-                    else:
-                        await ws.send_bytes(m)
-
-            tasks = [
-                asyncio.create_task(client_to_upstream()),
-                asyncio.create_task(upstream_to_client()),
-            ]
-            _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for t in pending:
-                t.cancel()
-    except Exception:
-        pass
-    finally:
-        try:
-            await ws.close()
-        except Exception:
-            pass
-
-
-@app.api_route(
-    "/{path:path}",
-    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
-)
-async def http_proxy(request: Request, path: str):
-    if not authed(request.cookies):
-        return RedirectResponse("/_login")
-
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
-    url = httpx.URL(path="/" + path, query=request.url.query.encode())
-    req = client.build_request(
-        request.method, url, headers=headers, content=request.stream()
-    )
-    try:
-        r = await client.send(req, stream=True)
-    except httpx.ConnectError:
-        return HTMLResponse("Backend is still starting, refresh in a few seconds.", 503)
-
-    resp_headers = {
-        k: v for k, v in r.headers.items() if k.lower() not in HOP_BY_HOP
-    }
-    return StreamingResponse(
-        r.aiter_raw(),
-        status_code=r.status_code,
-        headers=resp_headers,
-        background=BackgroundTask(r.aclose),
-    )
-
-
 if __name__ == "__main__":
-    start_backend()
     uvicorn.run(app, host="0.0.0.0", port=7860)

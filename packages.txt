@@ -1,5 +1,7 @@
-nodejs
-npm
 git
 curl
+wget
 tmux
+nano
+htop
+procps
