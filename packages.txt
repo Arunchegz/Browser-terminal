@@ -1,0 +1,5 @@
+nodejs
+npm
+git
+curl
+tmux
